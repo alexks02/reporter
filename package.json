@@ -1,6 +1,6 @@
 {
   "name": "@testomatio/reporter",
-  "version": "2.23.0",
+  "version": "2.24.0",
   "description": "Testomatio Reporter Client",
   "engines": {
     "node": ">=22"
@@ -106,7 +106,7 @@
     "mock-http-server": "^1.4.5",
     "pino": "^8.15.0",
     "prettier": "^3.2.5",
-    "puppeteer": "^22.15.0",
+    "puppeteer": "^25.18.1",
     "typescript": "^5.5.4",
     "vitest": "^5.0.5"
   },
