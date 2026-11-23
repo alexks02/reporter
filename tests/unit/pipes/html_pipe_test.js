@@ -860,6 +860,49 @@ describe('HTML report tests', () => {
     expect(startedAtLabel.nextElementSibling.textContent.trim()).to.equal('(02/01/2024 03:04:05)');
   });
 
+  // https://github.com/testomatio/reporter/issues/994
+  it('shows the run duration, not the sum of test durations, for parallel runs', async () => {
+    process.env.TESTOMATIO_HTML_REPORT_SAVE = '1';
+    const template = path.resolve(dirname, '../../..', 'src', 'template', 'testomatio.hbs');
+    const out = path.resolve(testOutputDir, 'duration-994.html');
+    const pipe = new HtmlPipe({}, {});
+    await pipe.createRun();
+    // 4 tests, 10s each, running in parallel: the run takes ~11s, the sum is 40s
+    pipe.startedAt = new Date(Date.now() - 11_000);
+
+    pipe.buildReport({
+      runParams: { status: 'passed', isParallel: true },
+      tests: [
+        { title: 'test 1', suite_title: 'Suite 1', status: 'passed', run_time: 10_000 },
+        { title: 'test 2', suite_title: 'Suite 2', status: 'passed', run_time: 10_000 },
+        { title: 'test 3', suite_title: 'Suite 3', status: 'passed', run_time: 10_000 },
+        { title: 'test 4', suite_title: 'Suite 4', status: 'passed', run_time: 10_000 },
+      ],
+      outputPath: out,
+      templatePath: template,
+      warningMsg: '',
+    });
+
+    const html = fs.readFileSync(out, 'utf-8');
+    const document = new JSDOM(html).window.document;
+    const durationLabel = Array.from(document.querySelectorAll('.stat-label')).find(element =>
+      element.textContent.includes('Duration'),
+    );
+    expect(durationLabel, 'Duration stat should exist').to.exist;
+    const duration = durationLabel.nextElementSibling.textContent.trim();
+    // wall-clock ~11s, not the 40s sum
+    expect(duration).to.match(/^0h 0m 1[01]s \d+ms$/);
+  });
+
+  it('falls back to the sum of test durations when the run start time is unknown', () => {
+    const pipe = new HtmlPipe({}, {});
+    const sum = pipe.getExecutionTime([
+      { run_time: 1500 },
+      { run_time: 2500 },
+    ]);
+    expect(sum).to.equal('0h 0m 4s 0ms');
+  });
+
   it('omits the Configuration section when no configuration is present', () => {
     const htmlContent = fs.readFileSync(filepath, 'utf-8');
     const dom = new JSDOM(htmlContent);
@@ -872,6 +915,112 @@ describe('HTML report tests', () => {
 
     expect(pipe.isEnabled).to.equal(true);
     expect(pipe.htmlReportDir).to.equal(path.join('output', 'report'));
+  });
+
+  it('shows each test its own metadata when grouped by suite or filtered by search', () => {
+    const metaTests = [
+      { title: 'test 1', suite_title: 'Suite A', status: 'passed', run_time: 1, rid: 'A1', meta: { browser: 'A1' } },
+      { title: 'test 1', suite_title: 'Suite B', status: 'passed', run_time: 1, rid: 'B1', meta: { browser: 'B1' } },
+      { title: 'test 2', suite_title: 'Suite A', status: 'passed', run_time: 1, rid: 'A2', meta: { browser: 'A2' } },
+      { title: 'test 2', suite_title: 'Suite B', status: 'passed', run_time: 1, rid: 'B2', meta: { browser: 'B2' } },
+    ];
+    const metaReportPath = path.resolve(testOutputDir, 'metadata-993.html');
+    const htmlPipe = new HtmlPipe({}, {});
+    htmlPipe.buildReport({
+      runParams: { status: 'passed' },
+      tests: metaTests,
+      outputPath: metaReportPath,
+      templatePath: path.resolve(dirname, '../../..', 'src', 'template', 'testomatio.hbs'),
+      warningMsg: '',
+    });
+
+    const htmlContent = fs.readFileSync(metaReportPath, 'utf-8');
+    const dom = new JSDOM(htmlContent, { runScripts: 'outside-only', url: 'https://localhost/' });
+    const { window } = dom;
+    window.google = { charts: { load() {}, setOnLoadCallback() {} } };
+
+    const scriptElements = window.document.querySelectorAll('script');
+    let pageScript = '';
+    for (const script of scriptElements) {
+      if (script.textContent && script.textContent.includes('function createTestItem')) {
+        pageScript = script.textContent;
+        break;
+      }
+    }
+    expect(pageScript).to.not.equal('');
+
+    // run the page script and both views (grouped by suite, then filtered by search)
+    // in the same eval scope: top-level `let` bindings (groupingMode, searchTerm) are
+    // not reachable from a separate eval call
+    window.eval(`
+      ${pageScript}
+      window.__readRenderedMeta = () => Array.from(document.querySelectorAll('.test-item')).map(item => ({
+        title: item.querySelector('.test-title').textContent.trim(),
+        suite: item.querySelector('.test-suite').textContent.trim(),
+        browser: item.querySelector('[data-meta-key="browser"] .metadata-value').textContent,
+      }));
+      groupingMode = 'suite';
+      renderTests();
+      window.__groupedMeta = window.__readRenderedMeta();
+      groupingMode = 'all';
+      searchTerm = 'suite b';
+      renderTests();
+      window.__filteredMeta = window.__readRenderedMeta();
+    `);
+
+    // grouped by suite: same order as allTests, but per-group indices used to break the lookup
+    expect(window.__groupedMeta).to.have.lengthOf(4);
+    for (const rendered of window.__groupedMeta) {
+      const expected = metaTests.find(t => t.title === rendered.title && t.suite_title === rendered.suite);
+      expect(expected, `unknown rendered test ${rendered.title} / ${rendered.suite}`).to.exist;
+      expect(rendered.browser).to.equal(expected.meta.browser);
+    }
+
+    // search filter: only Suite B tests are rendered, each with its own browser
+    expect(window.__filteredMeta).to.have.lengthOf(2);
+    for (const rendered of window.__filteredMeta) {
+      expect(rendered.suite).to.equal('Suite B');
+      const expected = metaTests.find(t => t.title === rendered.title && t.suite_title === rendered.suite);
+      expect(rendered.browser).to.equal(expected.meta.browser);
+    }
+  });
+
+  // https://github.com/testomatio/reporter/issues/992
+  it('writes one report per run output folder when tests carry outputDir', async () => {
+    const chromiumDir = path.resolve(testOutputDir, 'runs', 'dev_chromium_1');
+    const webkitDir = path.resolve(testOutputDir, 'runs', 'dev_webkit_1');
+    const pipe = new HtmlPipe({ html: true, reportDir: path.join(testOutputDir, 'report') }, {});
+    await pipe.createRun();
+
+    pipe.addTest({ title: 'test 1', suite_title: 'Suite 1', status: 'passed', run_time: 1, rid: 'c1', outputDir: chromiumDir });
+    pipe.addTest({ title: 'test 2', suite_title: 'Suite 2', status: 'failed', run_time: 2, rid: 'c2', outputDir: chromiumDir });
+    pipe.addTest({ title: 'test 1', suite_title: 'Suite 1', status: 'passed', run_time: 1, rid: 'w1', outputDir: webkitDir });
+    await pipe.finishRun({ status: 'passed' });
+
+    const chromiumReport = path.join(chromiumDir, 'report', 'testomatio-report.html');
+    const webkitReport = path.join(webkitDir, 'report', 'testomatio-report.html');
+    expect(fs.existsSync(chromiumReport)).to.be.true;
+    expect(fs.existsSync(webkitReport)).to.be.true;
+    expect(fs.existsSync(path.resolve(testOutputDir, 'report', 'testomatio-report.html'))).to.be.false;
+
+    const testsOf = report => {
+      const html = fs.readFileSync(report, 'utf-8');
+      const match = html.match(/let allTests = (\{.*?\}).totalTests;/s);
+      return JSON.parse(match[1]).totalTests;
+    };
+    expect(testsOf(chromiumReport).map(t => t.rid)).to.deep.equal(['c1', 'c2']);
+    expect(testsOf(webkitReport).map(t => t.rid)).to.deep.equal(['w1']);
+  });
+
+  it('writes a single report when no test carries outputDir', async () => {
+    const pipe = new HtmlPipe({ html: true, reportDir: path.join(testOutputDir, 'single-report') }, {});
+    await pipe.createRun();
+
+    pipe.addTest({ title: 'test 1', suite_title: 'Suite 1', status: 'passed', run_time: 1, rid: 's1' });
+    pipe.addTest({ title: 'test 2', suite_title: 'Suite 2', status: 'passed', run_time: 1, rid: 's2' });
+    await pipe.finishRun({ status: 'passed' });
+
+    expect(fs.existsSync(path.join(testOutputDir, 'single-report', 'testomatio-report.html'))).to.be.true;
   });
 });
 
